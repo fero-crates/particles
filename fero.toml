@@ -1,12 +1,9 @@
 [package]
 name = "particles"
-version = "0.1.0"
+version = "0.1.1"
 description = "Pooled 2D pixel particle emitters, ground decals, and FIFO accelerated fade-out corpse pools"
 license = "MIT"
 repository = "https://github.com/fero-crates/particles"
 authors = ["Fero Contributors"]
 categories = ["game-development", "graphics"]
 keywords = ["particles", "vfx", "corpse-pool", "decals", "2d"]
-
-[dependencies]
-math = "0.2.1"

@@ -1,0 +1,64 @@
+//! Integration tests for `particles`.
+
+use particles::{CorpsePool, Particle, ParticlePool};
+
+#[test]
+fn particle_emitter_ballistic_lifecycle() {
+    let mut pool = ParticlePool::new(32);
+
+    for i in 0..10u32 {
+        let vx = (i as f32) * 1.5;
+        let vy = -8.0;
+        let p = Particle::new(1, 0.0, 0.0, 0.6, 2.0, 0xfbbf24).with_secondary(vx, vy);
+        assert!(pool.spawn(p));
+    }
+    assert_eq!(pool.len(), 10);
+
+    // Apply gravity and integrate position over three 0.1s frames.
+    for _ in 0..3 {
+        pool.step_with(0.1, |p, dt| {
+            p.y2 += 9.8 * dt;
+            p.x += p.x2 * dt;
+            p.y += p.y2 * dt;
+        });
+    }
+    assert_eq!(pool.len(), 10);
+    assert!(pool.items()[5].x > 0.0);
+    assert!((pool.items()[0].progress() - 0.5).abs() < 0.01);
+
+    // Wind gust applied directly via items_mut.
+    for p in pool.items_mut() {
+        p.x2 += 2.0;
+    }
+
+    // Advance past total lifetime so all particles expire cleanly.
+    pool.step(0.35);
+    assert!(pool.is_empty());
+}
+
+#[test]
+fn corpse_pool_fifo_fade_and_burst_eviction() {
+    let mut corpses = CorpsePool::new(4, 12.0).with_hard_cap(6);
+
+    for i in 0..8u16 {
+        corpses.push(i, i as f32 * 2.0, 0.0, 0.25);
+    }
+    // Hard cap retains only the 6 newest corpses (kinds 2..=7).
+    assert_eq!(corpses.len(), 6);
+    assert_eq!(corpses.items()[0].kind, 2);
+    assert_eq!(corpses.items()[5].kind, 7);
+
+    // Two oldest retained entries are accelerated to 0.4s fade-out.
+    corpses.step(0.2);
+    assert_eq!(corpses.len(), 6);
+    assert!((corpses.items()[0].alpha() - 0.5).abs() < 0.01);
+    assert!((corpses.items()[2].alpha() - 1.0).abs() < 0.01);
+
+    // After another 0.25s, the two accelerated entries finish fading out.
+    corpses.step(0.25);
+    assert_eq!(corpses.len(), 4);
+    assert_eq!(corpses.items()[0].kind, 4);
+
+    corpses.clear();
+    assert!(corpses.is_empty());
+}

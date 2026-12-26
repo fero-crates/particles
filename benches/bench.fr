@@ -1,18 +1,35 @@
 //! Benchmarks for `particles`.
 
+use std::bench::{Bencher, black_box};
+
 use particles::{CorpsePool, Particle, ParticlePool};
 
 #[bench]
-fn bench_particles_and_corpses() {
+fn bench_particle_pool_spawn_and_step(b: &mut Bencher) {
     let mut fx = ParticlePool::new(1500);
-    for i in 0..1000u32 {
-        fx.spawn(Particle::new(0, i as f32, 0.0, 1.0, 1.0, 0xffffff));
-    }
-    fx.step(0.033);
+    b.iter(|| {
+        fx.clear();
+        for i in 0..1000u32 {
+            let p = Particle::new(0, i as f32, 0.0, 1.0, 1.0, 0xffffff).with_secondary(4.0, -2.0);
+            fx.spawn(p);
+        }
+        fx.step_with(0.033, |p, dt| {
+            p.x += p.x2 * dt;
+            p.y += p.y2 * dt;
+        });
+        black_box(fx.len())
+    });
+}
+
+#[bench]
+fn bench_corpse_pool_soft_cap_fade(b: &mut Bencher) {
     let mut corpses = CorpsePool::new(600, 10.0);
-    for i in 0..650u16 {
-        corpses.push(i % 10, i as f32, 0.0, 0.0);
-    }
-    corpses.step(0.5);
-    assert_eq!(corpses.len(), 600);
+    b.iter(|| {
+        corpses.clear();
+        for i in 0..650u16 {
+            corpses.push(i % 10, i as f32, 0.0, 0.0);
+        }
+        corpses.step(0.5);
+        black_box(corpses.len())
+    });
 }

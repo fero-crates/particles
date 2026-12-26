@@ -1,12 +1,16 @@
-//! Pooled 2D pixel particle emitter, persistent ground decals, and FIFO smooth-fade corpse pool.
+//! Pooled 2D pixel particle emitters, persistent ground decals, and FIFO smooth-fade
+//! corpse pools with bounded memory usage.
 //!
 //! # Quick Start
 //! ```fero
 //! use particles::{CorpsePool, Particle, ParticlePool};
 //!
 //! let mut fx = ParticlePool::new(512);
-//! fx.spawn(Particle::new(1, 10.0, 10.0, 0.5, 1.0, 0xfbbf24));
-//! fx.step(0.1);
+//! fx.spawn(Particle::new(1, 10.0, 10.0, 0.5, 1.0, 0xfbbf24).with_secondary(4.0, -2.0));
+//! fx.step_with(0.1, |p, dt| {
+//!     p.x += p.x2 * dt;
+//!     p.y += p.y2 * dt;
+//! });
 //! assert_eq!(fx.len(), 1);
 //!
 //! let mut corpses = CorpsePool::new(600, 12.0);
@@ -17,6 +21,9 @@
 
 #![deny(missing_docs)]
 
+const MIN_PARTICLE_LIFE: f32 = 0.001;
+const FADE_ACCEL_LIFE: f32 = 0.4;
+
 /// One short-lived 2D particle or effect instance.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Particle {
@@ -26,9 +33,15 @@ pub struct Particle {
     pub x: f32,
     /// Primary Y coordinate.
     pub y: f32,
-    /// Secondary X coordinate or velocity X.
+    /// Secondary X coordinate (e.g. beam/tracer endpoint) or velocity X.
+    ///
+    /// [`ParticlePool::step`] does not automatically integrate `x2`/`y2`; use
+    /// [`ParticlePool::items_mut`] or [`ParticlePool::step_with`] for custom motion.
     pub x2: f32,
-    /// Secondary Y coordinate or velocity Y.
+    /// Secondary Y coordinate (e.g. beam/tracer endpoint) or velocity Y.
+    ///
+    /// [`ParticlePool::step`] does not automatically integrate `x2`/`y2`; use
+    /// [`ParticlePool::items_mut`] or [`ParticlePool::step_with`] for custom motion.
     pub y2: f32,
     /// Elapsed lifetime in seconds.
     pub age: f32,
@@ -44,7 +57,14 @@ pub struct Particle {
 
 impl Particle {
     /// Constructs a particle at `(x, y)` with lifetime `life`, `size`, and `0xRRGGBB` `color`.
+    ///
+    /// Non-finite or sub-millisecond `life` values are clamped to `0.001` seconds.
     pub fn new(kind: u8, x: f32, y: f32, life: f32, size: f32, color: u32) -> Particle {
+        let clamped_life = if life.is_finite() {
+            life.max(MIN_PARTICLE_LIFE)
+        } else {
+            MIN_PARTICLE_LIFE
+        };
         Particle {
             kind,
             x,
@@ -52,15 +72,49 @@ impl Particle {
             x2: 0.0,
             y2: 0.0,
             age: 0.0,
-            life: life.max(0.001),
+            life: clamped_life,
             size,
             color,
             seed: 0,
         }
     }
 
-    /// Normalized progress in `0.0..=1.0`.
+    /// Sets the secondary coordinate or velocity `(x2, y2)`.
+    pub fn with_secondary(mut self, x2: f32, y2: f32) -> Particle {
+        self.x2 = x2;
+        self.y2 = y2;
+        self
+    }
+
+    /// Sets an explicit variation `seed` (preventing automatic seed assignment on spawn when
+    /// non-zero).
+    pub fn with_seed(mut self, seed: u32) -> Particle {
+        self.seed = seed;
+        self
+    }
+
+    /// Normalized lifetime progress in `0.0..=1.0`.
+    ///
+    /// Returns `1.0` if `life <= 0.0` or non-finite, and `0.0` if `age` is non-finite.
+    ///
+    /// # Examples
+    /// ```fero
+    /// use particles::Particle;
+    ///
+    /// let mut p = Particle::new(0, 0.0, 0.0, 2.0, 1.0, 0xffffff);
+    /// p.age = 0.5;
+    /// assert!((p.progress() - 0.25).abs() < 1e-6);
+    ///
+    /// p.life = 0.0;
+    /// assert_eq!(p.progress(), 1.0);
+    /// ```
     pub fn progress(&self) -> f32 {
+        if !self.life.is_finite() || self.life <= 0.0 {
+            return 1.0;
+        }
+        if !self.age.is_finite() {
+            return 0.0;
+        }
         (self.age / self.life).clamp(0.0, 1.0)
     }
 }
@@ -74,34 +128,86 @@ pub struct ParticlePool {
 }
 
 impl ParticlePool {
-    /// Creates a particle pool holding at most `capacity` active particles.
+    /// Creates a particle pool holding at most `capacity` active particles (at least `1`).
     pub fn new(capacity: usize) -> ParticlePool {
+        let cap = capacity.max(1);
         ParticlePool {
-            cap: capacity.max(1),
-            items: Vec::with_capacity(capacity.min(1024)),
+            cap,
+            items: Vec::with_capacity(cap.min(1024)),
             seq: 1,
         }
     }
 
-    /// Spawns a particle if below capacity, assigning a deterministic seed when `seed == 0`.
+    /// Maximum number of active particles this pool can hold.
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Spawns a particle if below capacity, assigning a deterministic non-zero seed when
+    /// `p.seed == 0`.
     pub fn spawn(&mut self, mut p: Particle) -> bool {
         if self.items.len() >= self.cap {
             return false;
         }
         if p.seed == 0 {
             self.seq = self.seq.wrapping_mul(2_654_435_761).wrapping_add(7919);
+            if self.seq == 0 {
+                self.seq = 1;
+            }
             p.seed = self.seq;
         }
         self.items.push(p);
         true
     }
 
-    /// Advances all particles by `dt` seconds and removes expired ones.
+    /// Advances all particles' `age` by `dt` seconds and removes expired ones (`age >= life`).
+    ///
+    /// This method does not integrate `x2`/`y2` into `x`/`y` because `x2`/`y2` may hold
+    /// either velocities or beam/tracer endpoints. Use [`ParticlePool::items_mut`] or
+    /// [`ParticlePool::step_with`] to update particle state each frame.
+    ///
+    /// Non-positive or non-finite `dt` values are ignored.
     pub fn step(&mut self, dt: f32) {
-        for p in self.items.iter_mut() {
-            p.age += dt;
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
         }
-        self.items.retain(|p| p.age < p.life);
+        self.items.retain_mut(|p| {
+            p.age += dt;
+            p.age < p.life
+        });
+    }
+
+    /// Advances all particles by `dt` seconds, invoking `update(particle, dt)` on each
+    /// particle that remains alive after aging, and removes expired particles.
+    ///
+    /// Non-positive or non-finite `dt` values are ignored.
+    ///
+    /// # Examples
+    /// ```fero
+    /// use particles::{Particle, ParticlePool};
+    ///
+    /// let mut pool = ParticlePool::new(16);
+    /// pool.spawn(Particle::new(0, 1.0, 2.0, 1.0, 1.0, 0xffffff).with_secondary(10.0, -5.0));
+    /// pool.step_with(0.25, |p, dt| {
+    ///     p.x += p.x2 * dt;
+    ///     p.y += p.y2 * dt;
+    /// });
+    /// assert!((pool.items()[0].x - 3.5).abs() < 1e-6);
+    /// assert!((pool.items()[0].y - 0.75).abs() < 1e-6);
+    /// ```
+    pub fn step_with(&mut self, dt: f32, mut update: impl FnMut(&mut Particle, f32)) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        self.items.retain_mut(|p| {
+            p.age += dt;
+            if p.age < p.life {
+                update(p, dt);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// Removes all active particles.
@@ -112,6 +218,23 @@ impl ParticlePool {
     /// Active particles slice.
     pub fn items(&self) -> &[Particle] {
         &self.items
+    }
+
+    /// Mutable slice of active particles for in-place position, velocity, or visual updates.
+    ///
+    /// # Examples
+    /// ```fero
+    /// use particles::{Particle, ParticlePool};
+    ///
+    /// let mut pool = ParticlePool::new(8);
+    /// pool.spawn(Particle::new(0, 0.0, 0.0, 1.0, 2.0, 0xff0000));
+    /// for p in pool.items_mut() {
+    ///     p.x += 5.0;
+    /// }
+    /// assert_eq!(pool.items()[0].x, 5.0);
+    /// ```
+    pub fn items_mut(&mut self) -> &mut [Particle] {
+        &mut self.items
     }
 
     /// Number of active particles.
@@ -144,27 +267,79 @@ pub struct Corpse {
 
 impl Corpse {
     /// Smooth fade-out alpha in `0.0..=1.0` during the final second of life.
+    ///
+    /// Returns `0.0` when `left <= 0.0` or non-finite.
     pub fn alpha(&self) -> f32 {
-        (self.left / self.total.min(1.0).max(0.001)).clamp(0.0, 1.0)
+        if !self.left.is_finite() || self.left <= 0.0 {
+            return 0.0;
+        }
+        let fade_window = if self.total.is_finite() {
+            self.total.min(1.0).max(MIN_PARTICLE_LIFE)
+        } else {
+            1.0
+        };
+        (self.left / fade_window).clamp(0.0, 1.0)
     }
 }
 
-/// Static corpse/decal instance pool with soft-cap FIFO fade acceleration (never pops abruptly).
+/// Static corpse/decal instance pool with soft-cap FIFO fade acceleration and a hard capacity
+/// ceiling to prevent unbounded growth during intense bursts.
+///
+/// Entries beyond `soft_cap` smoothly accelerate their fade-out to `0.4` seconds; if pushes
+/// arrive faster than `0.4` seconds and exceed `hard_cap` (defaulting to `soft_cap * 2`),
+/// the oldest entries are evicted immediately.
 #[derive(Clone, Debug)]
 pub struct CorpsePool {
     soft_cap: usize,
+    hard_cap: usize,
     default_life: f32,
     items: Vec<Corpse>,
 }
 
 impl CorpsePool {
-    /// Creates a corpse pool with `soft_cap` and `default_life` seconds per entry.
+    /// Creates a corpse pool with `soft_cap` (at least `1`), a default `hard_cap` of
+    /// `soft_cap.saturating_mul(2)`, and `default_life` seconds per entry (at least `0.4`).
     pub fn new(soft_cap: usize, default_life: f32) -> CorpsePool {
+        let sc = soft_cap.max(1);
         CorpsePool {
-            soft_cap: soft_cap.max(1),
-            default_life: default_life.max(0.4),
+            soft_cap: sc,
+            hard_cap: sc.saturating_mul(2),
+            default_life: sanitize_corpse_life(default_life),
             items: Vec::new(),
         }
+    }
+
+    /// Sets the hard capacity limit (clamped to at least `soft_cap`), evicting oldest entries
+    /// immediately if the pool already exceeds the new limit.
+    ///
+    /// # Examples
+    /// ```fero
+    /// use particles::CorpsePool;
+    ///
+    /// let mut pool = CorpsePool::new(2, 10.0).with_hard_cap(3);
+    /// for i in 0..5u16 {
+    ///     pool.push(i, i as f32, 0.0, 0.0);
+    /// }
+    /// assert_eq!(pool.len(), 3);
+    /// assert_eq!(pool.items()[0].kind, 2);
+    /// ```
+    pub fn with_hard_cap(mut self, hard_cap: usize) -> CorpsePool {
+        self.hard_cap = hard_cap.max(self.soft_cap);
+        if self.items.len() > self.hard_cap {
+            let excess = self.items.len() - self.hard_cap;
+            self.items.drain(0..excess);
+        }
+        self
+    }
+
+    /// Soft capacity threshold above which oldest entries accelerate fade-out to `0.4` seconds.
+    pub fn soft_cap(&self) -> usize {
+        self.soft_cap
+    }
+
+    /// Hard capacity limit bounding the maximum number of retained entries.
+    pub fn hard_cap(&self) -> usize {
+        self.hard_cap
     }
 
     /// Adds a fallen corpse/decal using `default_life`.
@@ -172,10 +347,25 @@ impl CorpsePool {
         self.push_with_life(kind, x, y, angle, self.default_life);
     }
 
-    /// Adds a fallen corpse/decal with an explicit total lifetime (`stay + fade` seconds).
-    /// Oldest entries accelerate fade-out to `0.4s` above `soft_cap`.
+    /// Adds a fallen corpse/decal with an explicit total lifetime (`stay + fade` seconds,
+    /// clamped to at least `0.4`).
+    ///
+    /// Oldest entries above `soft_cap` accelerate fade-out to `0.4` seconds in amortized O(1)
+    /// work, and entries exceeding `hard_cap` evict the oldest entry first.
+    ///
+    /// # Examples
+    /// ```fero
+    /// use particles::CorpsePool;
+    ///
+    /// let mut pool = CorpsePool::new(2, 10.0);
+    /// pool.push(0, 0.0, 0.0, 0.0);
+    /// pool.push(1, 1.0, 0.0, 0.0);
+    /// pool.push_with_life(2, 2.0, 0.0, 0.0, 5.0);
+    /// assert_eq!(pool.len(), 3);
+    /// assert!((pool.items()[0].left - 0.4).abs() < 1e-6);
+    /// ```
     pub fn push_with_life(&mut self, kind: u16, x: f32, y: f32, angle: f32, life: f32) {
-        let total = life.max(0.4);
+        let total = sanitize_corpse_life(life);
         self.items.push(Corpse {
             kind,
             x,
@@ -184,23 +374,40 @@ impl CorpsePool {
             left: total,
             total,
         });
+        if self.items.len() > self.hard_cap {
+            let drop_n = self.items.len() - self.hard_cap;
+            self.items.drain(0..drop_n);
+        }
         if self.items.len() > self.soft_cap {
-            let excess = self.items.len() - self.soft_cap;
-            for c in self.items.iter_mut().take(excess) {
-                if c.left > 0.4 {
-                    c.left = 0.4;
-                    c.total = 0.4;
+            let mut idx = self.items.len() - self.soft_cap;
+            while idx > 0 {
+                idx -= 1;
+                let c = &mut self.items[idx];
+                if c.left <= FADE_ACCEL_LIFE {
+                    break;
                 }
+                c.left = FADE_ACCEL_LIFE;
+                c.total = FADE_ACCEL_LIFE;
             }
         }
     }
 
     /// Advances all corpses by `dt` seconds and removes fully faded entries.
+    ///
+    /// Non-positive or non-finite `dt` values are ignored.
     pub fn step(&mut self, dt: f32) {
-        for c in self.items.iter_mut() {
-            c.left -= dt;
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
         }
-        self.items.retain(|c| c.left > 0.0);
+        self.items.retain_mut(|c| {
+            c.left -= dt;
+            c.left > 0.0
+        });
+    }
+
+    /// Removes all active corpses/decals.
+    pub fn clear(&mut self) {
+        self.items.clear();
     }
 
     /// Active corpse entries slice.
@@ -219,20 +426,137 @@ impl CorpsePool {
     }
 }
 
+fn sanitize_corpse_life(life: f32) -> f32 {
+    if life.is_finite() {
+        life.max(FADE_ACCEL_LIFE)
+    } else {
+        FADE_ACCEL_LIFE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn corpse_pool_accelerates_oldest_fade_above_soft_cap() {
+    fn particle_progress_handles_normal_zero_negative_and_nan() {
+        let mut p = Particle::new(1, 0.0, 0.0, 2.0, 1.5, 0xfbbf24);
+        assert_eq!(p.progress(), 0.0);
+        p.age = 1.0;
+        assert!((p.progress() - 0.5).abs() < 1e-6);
+        p.age = 5.0;
+        assert_eq!(p.progress(), 1.0);
+
+        // Mutating public fields to zero/negative/NaN must never produce NaN or Inf.
+        p.life = 0.0;
+        assert_eq!(p.progress(), 1.0);
+        p.life = -1.0;
+        assert_eq!(p.progress(), 1.0);
+        p.life = f32::NAN;
+        assert_eq!(p.progress(), 1.0);
+
+        p.life = 2.0;
+        p.age = f32::NAN;
+        assert_eq!(p.progress(), 0.0);
+
+        let sanitized = Particle::new(0, 0.0, 0.0, f32::NAN, 1.0, 0);
+        assert_eq!(sanitized.life, MIN_PARTICLE_LIFE);
+    }
+
+    #[test]
+    fn particle_pool_spawn_seed_step_and_items_mut() {
+        let mut pool = ParticlePool::new(2);
+        assert_eq!(pool.capacity(), 2);
+        assert!(pool.is_empty());
+
+        assert!(pool.spawn(Particle::new(1, 0.0, 0.0, 1.0, 1.0, 0xffffff).with_secondary(2.0, -4.0)));
+        assert!(pool.spawn(Particle::new(2, 5.0, 5.0, 0.2, 2.0, 0x00ff00).with_seed(42)));
+        assert!(!pool.spawn(Particle::new(3, 9.0, 9.0, 1.0, 1.0, 0x0000ff)));
+        assert_eq!(pool.len(), 2);
+        assert_ne!(pool.items()[0].seed, 0);
+        assert_eq!(pool.items()[1].seed, 42);
+
+        // Invalid dt values must not clear or rewind the pool.
+        pool.step(0.0);
+        pool.step(-0.5);
+        pool.step(f32::NAN);
+        pool.step(f32::INFINITY);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.items()[0].age, 0.0);
+
+        // step_with integrates motion for surviving particles and drops expired ones.
+        pool.step_with(0.25, |p, dt| {
+            p.x += p.x2 * dt;
+            p.y += p.y2 * dt;
+        });
+        assert_eq!(pool.len(), 1);
+        assert!((pool.items()[0].x - 0.5).abs() < 1e-6);
+        assert!((pool.items()[0].y - (-1.0)).abs() < 1e-6);
+
+        // items_mut allows direct in-place editing.
+        pool.items_mut()[0].size = 4.0;
+        assert_eq!(pool.items()[0].size, 4.0);
+
+        pool.clear();
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn corpse_alpha_and_pool_soft_and_hard_caps() {
         let mut pool = CorpsePool::new(2, 10.0);
+        assert_eq!(pool.soft_cap(), 2);
+        assert_eq!(pool.hard_cap(), 4);
+
         pool.push(0, 1.0, 1.0, 0.0);
         pool.push(1, 2.0, 2.0, 0.0);
         pool.push(2, 3.0, 3.0, 0.0);
         assert_eq!(pool.len(), 3);
         assert!((pool.items()[0].left - 0.4).abs() < 0.001);
+        assert!((pool.items()[0].alpha() - 1.0).abs() < 0.001);
+
+        // Non-positive and non-finite dt values must not clear or rewind corpses.
+        pool.step(0.0);
+        pool.step(-1.0);
+        pool.step(f32::NAN);
+        pool.step(f32::INFINITY);
+        assert_eq!(pool.len(), 3);
+
         pool.step(0.5);
         assert_eq!(pool.len(), 2);
         assert_eq!(pool.items()[0].kind, 1);
+
+        // Burst pushing beyond hard_cap evicts oldest entries and bounds memory.
+        for k in 10..20u16 {
+            pool.push(k, k as f32, 0.0, 0.0);
+        }
+        assert_eq!(pool.len(), 4);
+        assert_eq!(pool.items()[0].kind, 16);
+        assert!((pool.items()[0].left - 0.4).abs() < 0.001);
+        assert!((pool.items()[1].left - 0.4).abs() < 0.001);
+        assert!((pool.items()[2].left - 10.0).abs() < 0.001);
+
+        pool.clear();
+        assert!(pool.is_empty());
+
+        let zero_corpse = Corpse {
+            kind: 0,
+            x: 0.0,
+            y: 0.0,
+            angle: 0.0,
+            left: f32::NAN,
+            total: 0.0,
+        };
+        assert_eq!(zero_corpse.alpha(), 0.0);
+    }
+
+    #[test]
+    fn corpse_pool_custom_hard_cap_clamps_to_soft_cap() {
+        let mut pool = CorpsePool::new(3, 5.0).with_hard_cap(1);
+        assert_eq!(pool.hard_cap(), 3);
+        for i in 0..6u16 {
+            pool.push(i, 0.0, 0.0, 0.0);
+        }
+        assert_eq!(pool.len(), 3);
+        assert_eq!(pool.items()[0].kind, 3);
     }
 }
