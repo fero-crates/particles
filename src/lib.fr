@@ -1,0 +1,238 @@
+//! Pooled 2D pixel particle emitter, persistent ground decals, and FIFO smooth-fade corpse pool.
+//!
+//! # Quick Start
+//! ```fero
+//! use particles::{CorpsePool, Particle, ParticlePool};
+//!
+//! let mut fx = ParticlePool::new(512);
+//! fx.spawn(Particle::new(1, 10.0, 10.0, 0.5, 1.0, 0xfbbf24));
+//! fx.step(0.1);
+//! assert_eq!(fx.len(), 1);
+//!
+//! let mut corpses = CorpsePool::new(600, 12.0);
+//! corpses.push(3, 5.0, 6.0, 0.0);
+//! corpses.step(1.0);
+//! assert_eq!(corpses.len(), 1);
+//! ```
+
+#![deny(missing_docs)]
+
+/// One short-lived 2D particle or effect instance.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Particle {
+    /// Application-defined visual effect kind.
+    pub kind: u8,
+    /// Primary X coordinate.
+    pub x: f32,
+    /// Primary Y coordinate.
+    pub y: f32,
+    /// Secondary X coordinate or velocity X.
+    pub x2: f32,
+    /// Secondary Y coordinate or velocity Y.
+    pub y2: f32,
+    /// Elapsed lifetime in seconds.
+    pub age: f32,
+    /// Total lifetime in seconds.
+    pub life: f32,
+    /// Visual scale or radius.
+    pub size: f32,
+    /// Packed `0xRRGGBB` color.
+    pub color: u32,
+    /// Deterministic visual variation seed.
+    pub seed: u32,
+}
+
+impl Particle {
+    /// Constructs a particle at `(x, y)` with lifetime `life`, `size`, and `0xRRGGBB` `color`.
+    pub fn new(kind: u8, x: f32, y: f32, life: f32, size: f32, color: u32) -> Particle {
+        Particle {
+            kind,
+            x,
+            y,
+            x2: 0.0,
+            y2: 0.0,
+            age: 0.0,
+            life: life.max(0.001),
+            size,
+            color,
+            seed: 0,
+        }
+    }
+
+    /// Normalized progress in `0.0..=1.0`.
+    pub fn progress(&self) -> f32 {
+        (self.age / self.life).clamp(0.0, 1.0)
+    }
+}
+
+/// Capacity-bounded 2D particle pool.
+#[derive(Clone, Debug)]
+pub struct ParticlePool {
+    cap: usize,
+    items: Vec<Particle>,
+    seq: u32,
+}
+
+impl ParticlePool {
+    /// Creates a particle pool holding at most `capacity` active particles.
+    pub fn new(capacity: usize) -> ParticlePool {
+        ParticlePool {
+            cap: capacity.max(1),
+            items: Vec::with_capacity(capacity.min(1024)),
+            seq: 1,
+        }
+    }
+
+    /// Spawns a particle if below capacity, assigning a deterministic seed when `seed == 0`.
+    pub fn spawn(&mut self, mut p: Particle) -> bool {
+        if self.items.len() >= self.cap {
+            return false;
+        }
+        if p.seed == 0 {
+            self.seq = self.seq.wrapping_mul(2_654_435_761).wrapping_add(7919);
+            p.seed = self.seq;
+        }
+        self.items.push(p);
+        true
+    }
+
+    /// Advances all particles by `dt` seconds and removes expired ones.
+    pub fn step(&mut self, dt: f32) {
+        for p in self.items.iter_mut() {
+            p.age += dt;
+        }
+        self.items.retain(|p| p.age < p.life);
+    }
+
+    /// Removes all active particles.
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    /// Active particles slice.
+    pub fn items(&self) -> &[Particle] {
+        &self.items
+    }
+
+    /// Number of active particles.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Returns `true` if empty.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// Static ground corpse/decal entry with smooth FIFO accelerated fade-out when above soft cap.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Corpse {
+    /// Application-defined sprite or enemy definition index.
+    pub kind: u16,
+    /// World X coordinate.
+    pub x: f32,
+    /// World Y coordinate.
+    pub y: f32,
+    /// Orientation angle in radians.
+    pub angle: f32,
+    /// Remaining lifetime in seconds.
+    pub left: f32,
+    /// Initial lifetime in seconds.
+    pub total: f32,
+}
+
+impl Corpse {
+    /// Smooth fade-out alpha in `0.0..=1.0` during the final second of life.
+    pub fn alpha(&self) -> f32 {
+        (self.left / self.total.min(1.0).max(0.001)).clamp(0.0, 1.0)
+    }
+}
+
+/// Static corpse/decal instance pool with soft-cap FIFO fade acceleration (never pops abruptly).
+#[derive(Clone, Debug)]
+pub struct CorpsePool {
+    soft_cap: usize,
+    default_life: f32,
+    items: Vec<Corpse>,
+}
+
+impl CorpsePool {
+    /// Creates a corpse pool with `soft_cap` and `default_life` seconds per entry.
+    pub fn new(soft_cap: usize, default_life: f32) -> CorpsePool {
+        CorpsePool {
+            soft_cap: soft_cap.max(1),
+            default_life: default_life.max(0.4),
+            items: Vec::new(),
+        }
+    }
+
+    /// Adds a fallen corpse/decal using `default_life`.
+    pub fn push(&mut self, kind: u16, x: f32, y: f32, angle: f32) {
+        self.push_with_life(kind, x, y, angle, self.default_life);
+    }
+
+    /// Adds a fallen corpse/decal with an explicit total lifetime (`stay + fade` seconds).
+    /// Oldest entries accelerate fade-out to `0.4s` above `soft_cap`.
+    pub fn push_with_life(&mut self, kind: u16, x: f32, y: f32, angle: f32, life: f32) {
+        let total = life.max(0.4);
+        self.items.push(Corpse {
+            kind,
+            x,
+            y,
+            angle,
+            left: total,
+            total,
+        });
+        if self.items.len() > self.soft_cap {
+            let excess = self.items.len() - self.soft_cap;
+            for c in self.items.iter_mut().take(excess) {
+                if c.left > 0.4 {
+                    c.left = 0.4;
+                    c.total = 0.4;
+                }
+            }
+        }
+    }
+
+    /// Advances all corpses by `dt` seconds and removes fully faded entries.
+    pub fn step(&mut self, dt: f32) {
+        for c in self.items.iter_mut() {
+            c.left -= dt;
+        }
+        self.items.retain(|c| c.left > 0.0);
+    }
+
+    /// Active corpse entries slice.
+    pub fn items(&self) -> &[Corpse] {
+        &self.items
+    }
+
+    /// Number of active corpses.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Returns `true` if empty.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corpse_pool_accelerates_oldest_fade_above_soft_cap() {
+        let mut pool = CorpsePool::new(2, 10.0);
+        pool.push(0, 1.0, 1.0, 0.0);
+        pool.push(1, 2.0, 2.0, 0.0);
+        pool.push(2, 3.0, 3.0, 0.0);
+        assert_eq!(pool.len(), 3);
+        assert!((pool.items()[0].left - 0.4).abs() < 0.001);
+        pool.step(0.5);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.items()[0].kind, 1);
+    }
+}

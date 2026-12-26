@@ -1,0 +1,18 @@
+//! Benchmarks for `particles`.
+
+use particles::{CorpsePool, Particle, ParticlePool};
+
+#[bench]
+fn bench_particles_and_corpses() {
+    let mut fx = ParticlePool::new(1500);
+    for i in 0..1000u32 {
+        fx.spawn(Particle::new(0, i as f32, 0.0, 1.0, 1.0, 0xffffff));
+    }
+    fx.step(0.033);
+    let mut corpses = CorpsePool::new(600, 10.0);
+    for i in 0..650u16 {
+        corpses.push(i % 10, i as f32, 0.0, 0.0);
+    }
+    corpses.step(0.5);
+    assert_eq!(corpses.len(), 600);
+}
