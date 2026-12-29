@@ -386,8 +386,10 @@ impl CorpsePool {
                 if c.left <= FADE_ACCEL_LIFE {
                     break;
                 }
+                // The rest of the fade starts from the opacity it has now.
+                let alpha = c.alpha();
                 c.left = FADE_ACCEL_LIFE;
-                c.total = FADE_ACCEL_LIFE;
+                c.total = FADE_ACCEL_LIFE / alpha.max(FADE_ACCEL_LIFE);
             }
         }
     }

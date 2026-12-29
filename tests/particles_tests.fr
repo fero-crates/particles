@@ -62,3 +62,15 @@ fn corpse_pool_fifo_fade_and_burst_eviction() {
     corpses.clear();
     assert!(corpses.is_empty());
 }
+
+#[test]
+fn accelerated_corpse_keeps_its_opacity() {
+    let mut corpses = CorpsePool::new(1, 12.0);
+    corpses.push(0, 0.0, 0.0, 0.0);
+    corpses.step(11.5);
+    assert!((corpses.items()[0].alpha() - 0.5).abs() < 1e-3);
+    corpses.push(1, 0.0, 0.0, 0.0);
+    assert!((corpses.items()[0].alpha() - 0.5).abs() < 1e-3);
+    corpses.step(0.2);
+    assert!((corpses.items()[0].alpha() - 0.25).abs() < 1e-3);
+}
